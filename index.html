@@ -1635,6 +1635,8 @@ function updateBreath(now){
 }
 
 breatheBtn.addEventListener('click', () => {
+  // рука, що тягнулась до кнопки, щойно запустила вправу жестом — цей клік не має її зупинити
+  if(performance.now() - pushStartedAt < PUSH_CLICK_GUARD_MS) return;
   if(breathState === 'off') startBreath();
   else stopBreath(); // під час 'intro'/'running'/'done' — вихід у звичайний режим, прогрес скидається
 });
@@ -2624,10 +2626,11 @@ function fpsDebugTick(now){
     `verlet  ${PHYSICS_MODEL === 'verlet' ? fpsAvgText('verlet') + '/крок' : 'off'}\n` +
     `hand speed ${handSpeedNow.toFixed(0)} px/с (макс ${fpsHandSpeedMax.toFixed(0)})\n` +
     `gate    ${PHYSICS_MODEL === 'verlet' ? handGate.toFixed(2) + ' (макс ' + fpsGateMax.toFixed(2) + ')' : 'off'}\n` +
+    `push    x${pushRatioMax.toFixed(2)} (треба x${PUSH_GROW_RATIO})\n` +
     `render  ${fpsAvgText('render')}\n` +
     `overlay ${fpsAvgText('overlay')}`;
   fpsFrames = 0; fpsWindowStart = now;
-  fpsHandSpeedMax = 0; fpsGateMax = 0;
+  fpsHandSpeedMax = 0; fpsGateMax = 0; pushRatioMax = 0;
   for(const k in fpsStat){ fpsStat[k][0] = 0; fpsStat[k][1] = 0; }
 }
 
@@ -2664,6 +2667,21 @@ const HAND_MIN_HANDEDNESS_SCORE = 0.7;       // руки з handedness.score н�
 // Рахуються саме НОВІ кадри камери (а не кадри екрана); коротка перерва (до OFF-1 кадрів) руку не губить.
 const HAND_PRESENT_FRAMES_ON = 3;
 const HAND_PRESENT_FRAMES_OFF = 5;
+
+// --- ЖЕСТ "ПОШТОВХ" (push): відкрита долоня наближається до камери → стартує дихальна вправа ---
+// Наближення видно з того, що долоня в кадрі РОСТЕ. Вимагаємо росту і довжини (зап'ясток→середній
+// палець), і ширини (вказівний→мізинець) — поворот кисті змінює лише щось одне. Змах убік
+// відсікається обмеженням на зсув долоні. Жест працює, лише коли вправа не йде (спокій або екран
+// завершення). Кнопка Breathe лишається. Поріг росту підбирається на телефоні: рядок "push" у ?fps.
+const PUSH_GROW_RATIO = 1.3;       // у скільки разів долоня має вирости (1.3 ≈ з 50 см до 38 см від камери)
+const PUSH_WINDOW_MS = 600;        // за який час має статися це зростання
+const PUSH_MIN_TRACK_MS = 400;     // скільки руку мають бачити ДО початку поштовху (поява руки в кадрі не рахується)
+const PUSH_MAX_DRIFT = 0.9;        // макс. зсув центру долоні під час поштовху, у довжинах долоні
+const PUSH_MIN_OPEN_FINGERS = 3;   // скільки пальців (без великого) мають бути випрямлені
+const PUSH_CONFIRM_FRAMES = 2;     // скільки кадрів камери поспіль умова має виконуватись
+const PUSH_COOLDOWN_MS = 2000;     // пауза після виходу/завершення вправи, перш ніж жест знову спрацює
+const PUSH_CLICK_GUARD_MS = 1500;  // тягнучись натиснути кнопку, людина сама "штовхає": стільки часу після
+                                   // старту жестом клік по кнопці не зупиняє щойно почату вправу
 
 let handLandmarker = null;
 let faceLandmarker = null;
@@ -2826,6 +2844,54 @@ function pickHand(result){
   return null;
 }
 
+let pushHistory = [];              // {t, len, wid, cx, cy, open} за останні PUSH_WINDOW_MS
+let pushTrackStart = 0;            // з якого моменту рука відстежується без перерв (0 = ні)
+let pushHits = 0;                  // скільки кадрів поспіль умова поштовху виконується
+let pushBlockedUntil = 0;          // до якого часу жест ігнорується
+let pushStartedAt = -1e9;          // коли жест востаннє запустив вправу
+let pushRatioMax = 0;              // для лічильника ?fps: найбільше зростання долоні за секунду
+
+function resetPushGesture(){ pushHistory = []; pushTrackStart = 0; pushHits = 0; }
+
+// чи доступний жест: вправа не йде (спокій або екран завершення)
+function pushAvailable(){ return breathState === 'off' || breathState === 'done'; }
+
+// викликається раз на новий кадр камери з точками підтвердженої руки
+function updatePushGesture(lm, now){
+  if(!pushAvailable()){ resetPushGesture(); pushBlockedUntil = now + PUSH_COOLDOWN_MS; return; }
+  // у частках висоти кадру камери — щоб відстані по x і y були в одному масштабі
+  const aspect = (video.videoWidth || 640) / (video.videoHeight || 480);
+  const dist = (a, b) => Math.hypot((lm[a].x - lm[b].x)*aspect, lm[a].y - lm[b].y);
+  let open = 0;
+  for(const [tip, pip] of [[8,6],[12,10],[16,14],[20,18]]) if(dist(0, tip) > dist(0, pip)*1.15) open++;
+  let cx = 0, cy = 0;
+  for(const i of [0,5,9,13,17]){ cx += lm[i].x*aspect; cy += lm[i].y; }
+  const cur = { t: now, len: dist(0, 9), wid: dist(5, 17), cx: cx/5, cy: cy/5, open: open >= PUSH_MIN_OPEN_FINGERS };
+
+  if(!pushTrackStart) pushTrackStart = now;
+  pushHistory.push(cur);
+  while(pushHistory.length && now - pushHistory[0].t > PUSH_WINDOW_MS) pushHistory.shift();
+
+  let ratio = 0;   // найбільше зростання відносно будь-якого кадру у вікні
+  if(cur.open){
+    for(const ref of pushHistory){
+      if(ref === cur || !ref.open) continue;
+      // точка відліку — лише з кадрів, коли руку вже стабільно бачать: поява руки з наближенням не рахується
+      if(ref.t - pushTrackStart < PUSH_MIN_TRACK_MS) continue;
+      if(Math.hypot(cur.cx - ref.cx, cur.cy - ref.cy) > PUSH_MAX_DRIFT * ref.len) continue;
+      ratio = Math.max(ratio, Math.min(cur.len / ref.len, cur.wid / ref.wid));
+    }
+  }
+  if(ratio > pushRatioMax) pushRatioMax = ratio;
+
+  pushHits = (now >= pushBlockedUntil && ratio >= PUSH_GROW_RATIO) ? pushHits + 1 : 0;
+  if(pushHits >= PUSH_CONFIRM_FRAMES){
+    resetPushGesture();
+    pushStartedAt = now;
+    startBreath();
+  }
+}
+
 function detectLoop(){
   if(!running) return;
   const now = performance.now();
@@ -2880,7 +2946,8 @@ function detectLoop(){
 
       handX = px; handY = py;
       handPresent = true;
-      statusEl.textContent = 'hand in frame';
+      if(newCamFrame) updatePushGesture(lm, now);   // поштовх долонею → дихальна вправа
+      statusEl.textContent = pushAvailable() ? 'push forward to breathe' : 'hand in frame';
 
       // кінчики пальців: thumb, index, middle, ring, pinky
       const tipIdxs = [4, 8, 12, 16, 20];
@@ -2908,6 +2975,7 @@ function detectLoop(){
       handSmVx = handSmVy = 0;
       for(let f=0; f<5; f++){ fingerSmVx[f] = 0; fingerSmVy[f] = 0; }
       fingerPoints = [];
+      resetPushGesture();
       statusEl.textContent = 'hand not in frame';
       if(lmPicked){
         // але позицію запамʼятовуємо вже зараз, щоб у перший підтверджений кадр була швидкість
