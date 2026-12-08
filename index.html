@@ -462,7 +462,7 @@
 </div>
 
 <script type="module">
-import { HandLandmarker, FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+import { HandLandmarker, FaceLandmarker, FilesetResolver, DrawingUtils } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
 
 const video = document.getElementById('video');
 const canvas = document.getElementById('canvas');
@@ -2768,7 +2768,7 @@ async function initMediaPipe(){
   }
 }
 
-// точки прямо на відео-превʼю: рука — завжди, поки в кадрі; обличчя —
+// малюнок прямо на відео-превʼю: скелет руки — завжди, поки вона в кадрі; обличчя —
 // тільки в момент "дмухання" (rawFaceLm приходить не-null лише тоді).
 // Малюємо у СИРИХ (не дзеркальних) координатах 0..1 — сам canvas вже
 // дзеркалиться через CSS transform, разом з відео, тож усе збігається саме так
@@ -2778,20 +2778,7 @@ function drawCamOverlayPoints(rawHandLm, rawFaceLm){
   if(COW === 0 || COH === 0) return;
   camOverlayCtx.clearRect(0, 0, COW, COH);
 
-  if(rawHandLm){
-    // долоня — трохи більша точка по центру (те саме усереднення, що й у фізиці)
-    const idxs = [0,5,9,13,17];
-    let sx=0, sy=0;
-    for(const i of idxs){ sx += rawHandLm[i].x; sy += rawHandLm[i].y; }
-    sx/=idxs.length; sy/=idxs.length;
-    drawDot(sx*COW, sy*COH, 6, 'rgba(255,255,255,0.9)');
-
-    // кінчики пальців: thumb, index, middle, ring, pinky
-    const tipIdxs = [4, 8, 12, 16, 20];
-    for(const i of tipIdxs){
-      drawDot(rawHandLm[i].x*COW, rawHandLm[i].y*COH, 4, 'rgba(255,255,255,0.9)');
-    }
-  }
+  if(rawHandLm) drawHandSkeleton(rawHandLm);
 
   if(rawFaceLm){
     for(const i of FACE_POINT_IDXS){
@@ -2799,6 +2786,40 @@ function drawCamOverlayPoints(rawHandLm, rawFaceLm){
       if(p) drawDot(p.x*COW, p.y*COH, 3.5, 'rgba(255,205,140,0.95)'); // теплий колір — окремо від точок руки
     }
   }
+}
+
+// СКЕЛЕТ РУКИ на прев'ю камери (лише вигляд; трекінг і фізика беруть ті самі точки, що й раніше).
+// Кольори взяті з іконки застосунку. Розміри — в CSS-пікселях прев'ю
+const SKELETON_LINE_COLOR = 'rgba(250,214,160,0.7)';  // пісочно-кремові лінії, 70% непрозорості
+const SKELETON_LINE_WIDTH = 1.5;
+const SKELETON_DOT_COLOR = '#f76b35';                 // корал зі смуг мушлі
+const SKELETON_JOINT_RADIUS = 1.5;                    // внутрішні суглоби
+const SKELETON_TIP_RADIUS = 2.6;                      // кінчики пальців
+const SKELETON_PALM_RADIUS = 3;                       // центр долоні
+const SKELETON_GLOW_COLOR = 'rgba(248,149,80,1)';     // помаранч сонця — світіння навколо кінчиків
+const SKELETON_GLOW_BLUR = 6;
+const FINGERTIP_IDXS = [4, 8, 12, 16, 20];
+let handDrawer = null;
+
+function drawHandSkeleton(lm){
+  // відео у прев'ю обрізається по краях (object-fit: cover) — точки зсуваємо так само, щоб лягали на руку
+  const vw = video.videoWidth || COW, vh = video.videoHeight || COH;
+  const fit = Math.max(COW / vw, COH / vh);
+  const pts = lm.map(p => ({ x: 0.5 + (p.x - 0.5) * vw * fit / COW, y: 0.5 + (p.y - 0.5) * vh * fit / COH }));
+  const palm = { x: 0, y: 0 };   // те саме усереднення, що й у фізиці
+  for(const i of [0,5,9,13,17]){ palm.x += pts[i].x / 5; palm.y += pts[i].y / 5; }
+
+  if(!handDrawer) handDrawer = new DrawingUtils(camOverlayCtx);
+  const dots = (list, radius) => handDrawer.drawLandmarks(list, { color: SKELETON_DOT_COLOR, lineWidth: 0.1, radius: radius * DPR });
+  camOverlayCtx.save();
+  camOverlayCtx.setTransform(1,0,0,1,0,0);   // DrawingUtils рахує в пікселях полотна, тому розміри множимо на DPR
+  handDrawer.drawConnectors(pts, HandLandmarker.HAND_CONNECTIONS, { color: SKELETON_LINE_COLOR, lineWidth: SKELETON_LINE_WIDTH * DPR });
+  dots(pts.filter((p, i) => !FINGERTIP_IDXS.includes(i)), SKELETON_JOINT_RADIUS);
+  dots([palm], SKELETON_PALM_RADIUS);
+  camOverlayCtx.shadowColor = SKELETON_GLOW_COLOR;
+  camOverlayCtx.shadowBlur = SKELETON_GLOW_BLUR * DPR;
+  dots(FINGERTIP_IDXS.map(i => pts[i]), SKELETON_TIP_RADIUS);
+  camOverlayCtx.restore();
 }
 
 function drawDot(x, y, r, color){
