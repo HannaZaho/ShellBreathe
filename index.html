@@ -2778,6 +2778,14 @@ function drawCamOverlayPoints(rawHandLm, rawFaceLm){
   if(COW === 0 || COH === 0) return;
   camOverlayCtx.clearRect(0, 0, COW, COH);
 
+  // малюємо той самий кадр камери, на якому щойно шукали руку: живе відео під canvas іде трохи попереду
+  // розпізнавання, і скелет поверх нього "відставав" би. Тут кадр і скелет завжди з одного моменту
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if(vw && vh){
+    const fit = Math.max(COW / vw, COH / vh);   // так само, як object-fit: cover у відео
+    camOverlayCtx.drawImage(video, (COW - vw * fit) / 2, (COH - vh * fit) / 2, vw * fit, vh * fit);
+  }
+
   if(rawHandLm) drawHandSkeleton(rawHandLm);
 
   if(rawFaceLm){
@@ -2861,7 +2869,6 @@ function startVideoFrameTracking(){
 // стан захисту від хибних кадрів руки
 let handOnStreak = 0, handOffStreak = 0;   // скільки нових кадрів камери поспіль є / нема розпізнавання
 let handConfirmed = false;                 // чи рука вважається "в кадрі" (після ON поспіль кадрів, до OFF поспіль без неї)
-let lastRawHandLm = null;                  // останні точки руки — тримаємо превʼю в межах короткої перерви
 // вибір руки з результату MediaPipe: перша з handedness.score >= HAND_MIN_HANDEDNESS_SCORE;
 // якщо score не повертається — приймаємо (поріг не застосовується)
 function pickHand(result){
@@ -2979,7 +2986,6 @@ function detectLoop(){
     const tHand = FPS_DEBUG ? performance.now() : 0;
     const result = handLandmarker.detectForVideo(video, now);
     if(FPS_DEBUG) fpsAdd('hand', performance.now() - tHand);
-    let rawHandLm = null;
     // захист від одиничних хибних кадрів: рахуємо лише НОВІ кадри камери (на дублікатах лічильники стоять)
     const lmPicked = pickHand(result);
     const newCamFrame = !videoFrameCounting || videoFrameCounter !== lastCountedVideoFrame;
@@ -2991,8 +2997,6 @@ function detectLoop(){
     }
     if(lmPicked && handConfirmed){
       const lm = lmPicked;
-      rawHandLm = lm; // для точок на превʼю — без дзеркалення й без масштабу W/H
-      lastRawHandLm = lm;
       // центр долоні: середнє кількох базових точок
       const idxs = [0,5,9,13,17];
       let sx=0, sy=0;
@@ -3044,7 +3048,6 @@ function detectLoop(){
     } else if(handConfirmed){
       // коротка перерва розпізнавання (менше HAND_PRESENT_FRAMES_OFF кадрів): тримаємо останній стан руки,
       // нічого не оновлюємо — рука не "блимає" і швидкість не стрибає
-      rawHandLm = lastRawHandLm;
     } else {
       // рука ще не підтверджена (менше HAND_PRESENT_FRAMES_ON кадрів поспіль) або вже втрачена
       handPresent = false;
@@ -3061,7 +3064,7 @@ function detectLoop(){
         for(const i of [0,5,9,13,17]){ sx += lmp[i].x; sy += lmp[i].y; }
         prevHandX = (1 - sx/5) * W; prevHandY = (sy/5) * H; prevHandT = now;
         prevFingerPoints = [4,8,12,16,20].map(i => ({ x: (1 - lmp[i].x) * W, y: lmp[i].y * H }));
-      } else lastRawHandLm = null;
+      }
     }
 
     // друга модель — обличчя: сигнал "дмухання" (cheekPuff) + самі точки
@@ -3088,7 +3091,8 @@ function detectLoop(){
     }
 
     const tOverlay = FPS_DEBUG ? performance.now() : 0;
-    drawCamOverlayPoints(rawHandLm, rawFaceLm);
+    // скелет — лише якщо руку знайдено саме на цьому кадрі (старі точки на новому кадрі виглядали б відставанням)
+    drawCamOverlayPoints(handConfirmed ? lmPicked : null, rawFaceLm);
     if(FPS_DEBUG) fpsAdd('overlay', performance.now() - tOverlay);
   }
   requestAnimationFrame(detectLoop);
