@@ -2624,11 +2624,11 @@ function fpsDebugTick(now){
     `verlet  ${PHYSICS_MODEL === 'verlet' ? fpsAvgText('verlet') + '/крок' : 'off'}\n` +
     `hand speed ${handSpeedNow.toFixed(0)} px/с (макс ${fpsHandSpeedMax.toFixed(0)})\n` +
     `gate    ${PHYSICS_MODEL === 'verlet' ? handGate.toFixed(2) + ' (макс ' + fpsGateMax.toFixed(2) + ')' : 'off'}\n` +
-    `push    x${pushRatioMax.toFixed(2)} (треба x${PUSH_GROW_RATIO})\n` +
+    `push    x${pushRatioMax.toFixed(2)} (треба x${PUSH_GROW_RATIO}) ріст ${pushRiseMax}/${PUSH_RISE_FRAMES} вбік ${pushSideMax.toFixed(1)}/${PUSH_MAX_SIDE_SPEED}\n` +
     `render  ${fpsAvgText('render')}\n` +
     `overlay ${fpsAvgText('overlay')}`;
   fpsFrames = 0; fpsWindowStart = now;
-  fpsHandSpeedMax = 0; fpsGateMax = 0; pushRatioMax = 0;
+  fpsHandSpeedMax = 0; fpsGateMax = 0; pushRatioMax = 0; pushRiseMax = 0; pushSideMax = 0;
   for(const k in fpsStat){ fpsStat[k][0] = 0; fpsStat[k][1] = 0; }
 }
 
@@ -2671,12 +2671,21 @@ const HAND_PRESENT_FRAMES_OFF = 5;
 // палець), і ширини (вказівний→мізинець) — поворот кисті змінює лише щось одне. Змах убік
 // відсікається обмеженням на зсув долоні. Жест працює, лише коли вправа не йде (спокій або екран
 // завершення). Кнопка Breathe лишається. Поріг росту підбирається на телефоні: рядок "push" у ?fps.
-const PUSH_GROW_RATIO = 1.3;       // у скільки разів долоня має вирости (1.3 ≈ з 50 см до 38 см від камери)
+const PUSH_GROW_RATIO = 1.3;       // ПОРІГ ВХОДУ: у скільки разів долоня має вирости (1.3 ≈ з 50 см до 38 см від камери)
+const PUSH_RELEASE_RATIO = 1.1;    // ПОРІГ ВИХОДУ: розпочатий поштовх закінчується, лише коли долоня впала нижче цього
+const PUSH_RISE_FRAMES = 3;        // скільки кадрів камери долоня має рости поспіль (одиничний стрибок не рахується)
+const PUSH_RISE_TOTAL = 0.10;      // на скільки долоня має вирости за ці кадри разом (0.10 = 10%; дрібний шум не дотягує)
+const PUSH_STEP_SHARE = 0.75;      // найбільший крок не може давати понад цю частку всього росту (інакше це стрибок)
+const PUSH_RISE_STEP = 0.015;      // кадр рахується ростом, коли долоня більша за досягнутий максимум на стільки (1.5%)
+const PUSH_RISE_DIP = 0.03;        // спад від максимуму, який одразу обриває ріст (один кадр без росту — прощається)
+const PUSH_RISE_MEMORY_MS = 300;   // стільки часу після такого росту ще можна перетнути поріг входу
+const PUSH_MAX_SIDE_SPEED = 3.5;   // швидкість долоні вбік/вгору-вниз, у довжинах долоні за секунду; швидше — це змах
+const PUSH_SIDE_SPAN_MS = 150;     // за який відрізок міряється ця швидкість
 const PUSH_WINDOW_MS = 600;        // за який час має статися це зростання
 const PUSH_MIN_TRACK_MS = 400;     // скільки руку мають бачити ДО початку поштовху (поява руки в кадрі не рахується)
 const PUSH_MAX_DRIFT = 0.9;        // макс. зсув центру долоні під час поштовху, у довжинах долоні
 const PUSH_MIN_OPEN_FINGERS = 3;   // скільки пальців (без великого) мають бути випрямлені
-const PUSH_CONFIRM_FRAMES = 2;     // скільки кадрів камери поспіль умова має виконуватись
+const PUSH_CONFIRM_FRAMES = 2;     // скільки кадрів камери має тривати поштовх (від порогу входу, не падаючи нижче виходу)
 const PUSH_COOLDOWN_MS = 2000;     // пауза після виходу/завершення вправи, перш ніж жест знову спрацює
 const PUSH_CLICK_GUARD_MS = 1500;  // тягнучись натиснути кнопку, людина сама "штовхає": стільки часу після
                                    // старту жестом клік по кнопці не зупиняє щойно почату вправу
@@ -2842,14 +2851,23 @@ function pickHand(result){
   return null;
 }
 
-let pushHistory = [];              // {t, len, wid, cx, cy, open} за останні PUSH_WINDOW_MS
+let pushHistory = [];              // {t, len, wid, mLen, mWid, size, cx, cy, open} за останні PUSH_WINDOW_MS
 let pushTrackStart = 0;            // з якого моменту рука відстежується без перерв (0 = ні)
-let pushHits = 0;                  // скільки кадрів поспіль умова поштовху виконується
+let pushHits = 0;                  // скільки кадрів триває розпочатий поштовх
+let pushBase = null;               // точка відліку розпочатого поштовху (null = поштовху зараз немає)
+let pushSizeTop = 0;               // досягнутий максимум розміру долоні в поточному рості
+let pushRise = 0, pushFlat = 0;    // кадрів росту поспіль / майже рівних кадрів поспіль
+let pushRiseFrom = 0, pushStepMax = 0;  // розмір долоні на початку поточного росту / найбільший крок у ньому
+let pushRiseOkAt = -1e9;           // коли востаннє був стабільний ріст (PUSH_RISE_FRAMES кадрів)
 let pushBlockedUntil = 0;          // до якого часу жест ігнорується
 let pushStartedAt = -1e9;          // коли жест востаннє запустив вправу
 let pushRatioMax = 0;              // для лічильника ?fps: найбільше зростання долоні за секунду
+let pushRiseMax = 0, pushSideMax = 0;   // для ?fps: найдовший ріст і найбільша бічна швидкість за секунду
 
-function resetPushGesture(){ pushHistory = []; pushTrackStart = 0; pushHits = 0; }
+function resetPushGesture(){
+  pushHistory = []; pushTrackStart = 0; pushHits = 0; pushBase = null;
+  pushSizeTop = 0; pushRise = 0; pushFlat = 0; pushRiseOkAt = -1e9; pushRiseFrom = 0; pushStepMax = 0;
+}
 
 // чи доступний жест: вправа не йде (спокій або екран завершення)
 function pushAvailable(){ return breathState === 'off' || breathState === 'done'; }
@@ -2870,19 +2888,55 @@ function updatePushGesture(lm, now){
   pushHistory.push(cur);
   while(pushHistory.length && now - pushHistory[0].t > PUSH_WINDOW_MS) pushHistory.shift();
 
-  let ratio = 0;   // найбільше зростання відносно будь-якого кадру у вікні
+  // згладжування: довжина й ширина долоні — медіана 3 останніх кадрів, тож викид в одному кадрі зникає
+  const med = key => { const v = pushHistory.slice(-3).map(h => h[key]).sort((x, y) => x - y); return v[Math.floor(v.length/2)]; };
+  cur.mLen = med('len'); cur.mWid = med('wid');
+  cur.size = Math.sqrt(cur.mLen * cur.mWid);
+  // стабільний ріст: долоня кадр за кадром бере новий максимум, і ріст розподілений між кадрами.
+  // Миттєвий стрибок — це один великий крок плюс дрібний шум, тому не проходить
+  const restart = () => { pushRise = 0; pushFlat = 0; pushStepMax = 0; pushSizeTop = pushRiseFrom = cur.size; };
+  if(!pushSizeTop) restart();
+  else if(cur.size >= pushSizeTop * (1 + PUSH_RISE_STEP)){
+    pushStepMax = Math.max(pushStepMax, cur.size - pushSizeTop);
+    pushRise++; pushFlat = 0; pushSizeTop = cur.size;
+  } else if(cur.size <= pushSizeTop * (1 - PUSH_RISE_DIP) || ++pushFlat > 1) restart();
+  const grown = pushSizeTop - pushRiseFrom;
+  if(pushRise >= PUSH_RISE_FRAMES && grown >= pushRiseFrom * PUSH_RISE_TOTAL && pushStepMax <= grown * PUSH_STEP_SHARE) pushRiseOkAt = now;
+  if(pushRise > pushRiseMax) pushRiseMax = pushRise;
+
+  // бічна швидкість центру долоні за останні PUSH_SIDE_SPAN_MS
+  let past = null;
+  for(let i = pushHistory.length - 2; i >= 0; i--){
+    past = pushHistory[i];
+    if(now - past.t >= PUSH_SIDE_SPAN_MS) break;
+  }
+  const side = past ? Math.hypot(cur.cx - past.cx, cur.cy - past.cy) / past.len
+                      / (Math.max(now - past.t, PUSH_SIDE_SPAN_MS) / 1000) : 0;
+  if(side > pushSideMax) pushSideMax = side;
+
+  let ratio = 0, best = null;   // найбільше зростання відносно будь-якого кадру у вікні
   if(cur.open){
     for(const ref of pushHistory){
       if(ref === cur || !ref.open) continue;
       // точка відліку — лише з кадрів, коли руку вже стабільно бачать: поява руки з наближенням не рахується
       if(ref.t - pushTrackStart < PUSH_MIN_TRACK_MS) continue;
       if(Math.hypot(cur.cx - ref.cx, cur.cy - ref.cy) > PUSH_MAX_DRIFT * ref.len) continue;
-      ratio = Math.max(ratio, Math.min(cur.len / ref.len, cur.wid / ref.wid));
+      const r = Math.min(cur.mLen / ref.mLen, cur.mWid / ref.mWid);
+      if(r > ratio){ ratio = r; best = ref; }
     }
   }
   if(ratio > pushRatioMax) pushRatioMax = ratio;
 
-  pushHits = (now >= pushBlockedUntil && ratio >= PUSH_GROW_RATIO) ? pushHits + 1 : 0;
+  if(side > PUSH_MAX_SIDE_SPEED){
+    // рука махає, а не йде вперед: розпочатий поштовх і накопичений ріст не рахуються
+    pushBase = null; pushHits = 0; pushRise = 0; pushRiseOkAt = -1e9;
+  } else if(pushBase){
+    // поштовх уже почався: міряємо від тієї самої точки відліку, кінець — лише нижче порогу виходу
+    if(Math.min(cur.mLen / pushBase.mLen, cur.mWid / pushBase.mWid) < PUSH_RELEASE_RATIO){ pushBase = null; pushHits = 0; }
+    else pushHits++;
+  } else if(now >= pushBlockedUntil && ratio >= PUSH_GROW_RATIO && now - pushRiseOkAt <= PUSH_RISE_MEMORY_MS){
+    pushBase = best; pushHits = 1;
+  }
   if(pushHits >= PUSH_CONFIRM_FRAMES){
     resetPushGesture();
     pushStartedAt = now;
