@@ -1463,6 +1463,7 @@ function fadeEnvelope(t, dur, fade){
 }
 
 function startBreath(){
+  blockPushGesture();
   breathCyclesDone = 0;       // нова вправа — усі крапки знову "наступні"
   breathState = 'intro';
   breathStateStart = performance.now();
@@ -1484,6 +1485,7 @@ function startBreath(){
 // breathCyclesStart НЕ скидаємо — огинаюча руху доживає неперервно, поки
 // blend згасає до 0, тож повернення до органіки без стрибка
 function stopBreath(){
+  blockPushGesture();
   breathCyclesDone = 0;       // перерваний цикл не зараховується, прогрес скидається
   breathState = 'off';
   breathBlendTarget = 0;
@@ -1501,6 +1503,7 @@ function stopBreath(){
 // автозавершення після BREATH_TOTAL_CYCLES: рух повертається до органічного,
 // панель лишається — підсумок і пропозиція повторити
 function finishBreath(now){
+  blockPushGesture();
   breathState = 'done';
   breathStateStart = now;
   breathBlendTarget = 0;
@@ -1634,7 +1637,7 @@ function updateBreath(now){
 
 breatheBtn.addEventListener('click', () => {
   // рука, що тягнулась до кнопки, щойно запустила вправу жестом — цей клік не має її зупинити
-  if(performance.now() - pushStartedAt < PUSH_CLICK_GUARD_MS) return;
+  if(performance.now() - pushFiredAt < PUSH_CLICK_GUARD_MS) return;
   if(breathState === 'off') startBreath();
   else stopBreath(); // під час 'intro'/'running'/'done' — вихід у звичайний режим, прогрес скидається
 });
@@ -2666,11 +2669,11 @@ const HAND_MIN_HANDEDNESS_SCORE = 0.7;       // руки з handedness.score н�
 const HAND_PRESENT_FRAMES_ON = 3;
 const HAND_PRESENT_FRAMES_OFF = 5;
 
-// --- ЖЕСТ "ПОШТОВХ" (push): відкрита долоня наближається до камери → стартує дихальна вправа ---
+// --- ЖЕСТ "ПОШТОВХ" (push): відкрита долоня наближається до камери → старт дихальної вправи, а під час неї — стоп ---
 // Наближення видно з того, що долоня в кадрі РОСТЕ. Вимагаємо росту і довжини (зап'ясток→середній
 // палець), і ширини (вказівний→мізинець) — поворот кисті змінює лише щось одне. Змах убік
-// відсікається обмеженням на зсув долоні. Жест працює, лише коли вправа не йде (спокій або екран
-// завершення). Кнопка Breathe лишається. Поріг росту підбирається на телефоні: рядок "push" у ?fps.
+// відсікається обмеженням на зсув долоні. У спокої та на екрані завершення поштовх запускає вправу,
+// під час вправи (вступ і цикли) — зупиняє її, як кнопка Stop. Кнопки Breathe/Stop лишаються. Поріг росту підбирається на телефоні: рядок "push" у ?fps.
 const PUSH_GROW_RATIO = 1.3;       // ПОРІГ ВХОДУ: у скільки разів долоня має вирости (1.3 ≈ з 50 см до 38 см від камери)
 const PUSH_RELEASE_RATIO = 1.1;    // ПОРІГ ВИХОДУ: розпочатий поштовх закінчується, лише коли долоня впала нижче цього
 const PUSH_RISE_FRAMES = 3;        // скільки кадрів камери долоня має рости поспіль (одиничний стрибок не рахується)
@@ -2686,9 +2689,9 @@ const PUSH_MIN_TRACK_MS = 400;     // скільки руку мають бач�
 const PUSH_MAX_DRIFT = 0.9;        // макс. зсув центру долоні під час поштовху, у довжинах долоні
 const PUSH_MIN_OPEN_FINGERS = 3;   // скільки пальців (без великого) мають бути випрямлені
 const PUSH_CONFIRM_FRAMES = 2;     // скільки кадрів камери має тривати поштовх (від порогу входу, не падаючи нижче виходу)
-const PUSH_COOLDOWN_MS = 2000;     // пауза після виходу/завершення вправи, перш ніж жест знову спрацює
+const PUSH_COOLDOWN_MS = 2000;     // пауза після старту, зупинки чи завершення вправи, перш ніж жест знову спрацює
 const PUSH_CLICK_GUARD_MS = 1500;  // тягнучись натиснути кнопку, людина сама "штовхає": стільки часу після
-                                   // старту жестом клік по кнопці не зупиняє щойно почату вправу
+                                   // спрацювання жесту клік по кнопці ігнорується (щоб не скасувати його)
 
 let handLandmarker = null;
 let faceLandmarker = null;
@@ -2860,7 +2863,7 @@ let pushRise = 0, pushFlat = 0;    // кадрів росту поспіль / �
 let pushRiseFrom = 0, pushStepMax = 0;  // розмір долоні на початку поточного росту / найбільший крок у ньому
 let pushRiseOkAt = -1e9;           // коли востаннє був стабільний ріст (PUSH_RISE_FRAMES кадрів)
 let pushBlockedUntil = 0;          // до якого часу жест ігнорується
-let pushStartedAt = -1e9;          // коли жест востаннє запустив вправу
+let pushFiredAt = -1e9;            // коли жест востаннє спрацював (старт або стоп)
 let pushRatioMax = 0;              // для лічильника ?fps: найбільше зростання долоні за секунду
 let pushRiseMax = 0, pushSideMax = 0;   // для ?fps: найдовший ріст і найбільша бічна швидкість за секунду
 
@@ -2869,12 +2872,14 @@ function resetPushGesture(){
   pushSizeTop = 0; pushRise = 0; pushFlat = 0; pushRiseOkAt = -1e9; pushRiseFrom = 0; pushStepMax = 0;
 }
 
-// чи доступний жест: вправа не йде (спокій або екран завершення)
-function pushAvailable(){ return breathState === 'off' || breathState === 'done'; }
+// що зробить поштовх зараз: під час вправи (вступ і цикли) — стоп, інакше — старт
+function pushStops(){ return breathState === 'intro' || breathState === 'running'; }
+
+// викликається при старті, зупинці та завершенні вправи: рух, початий до цього моменту, не рахується
+function blockPushGesture(){ resetPushGesture(); pushBlockedUntil = performance.now() + PUSH_COOLDOWN_MS; }
 
 // викликається раз на новий кадр камери з точками підтвердженої руки
 function updatePushGesture(lm, now){
-  if(!pushAvailable()){ resetPushGesture(); pushBlockedUntil = now + PUSH_COOLDOWN_MS; return; }
   // у частках висоти кадру камери — щоб відстані по x і y були в одному масштабі
   const aspect = (video.videoWidth || 640) / (video.videoHeight || 480);
   const dist = (a, b) => Math.hypot((lm[a].x - lm[b].x)*aspect, lm[a].y - lm[b].y);
@@ -2938,9 +2943,8 @@ function updatePushGesture(lm, now){
     pushBase = best; pushHits = 1;
   }
   if(pushHits >= PUSH_CONFIRM_FRAMES){
-    resetPushGesture();
-    pushStartedAt = now;
-    startBreath();
+    pushFiredAt = now;
+    if(pushStops()) stopBreath(); else startBreath();   // обидві самі скидають жест і ставлять паузу
   }
 }
 
@@ -2998,8 +3002,8 @@ function detectLoop(){
 
       handX = px; handY = py;
       handPresent = true;
-      if(newCamFrame) updatePushGesture(lm, now);   // поштовх долонею → дихальна вправа
-      statusEl.textContent = pushAvailable() ? 'push forward to breathe' : 'hand in frame';
+      if(newCamFrame) updatePushGesture(lm, now);   // поштовх долонею → старт / стоп вправи
+      statusEl.textContent = pushStops() ? 'push forward to stop' : 'push forward to breathe';
 
       // кінчики пальців: thumb, index, middle, ring, pinky
       const tipIdxs = [4, 8, 12, 16, 20];
